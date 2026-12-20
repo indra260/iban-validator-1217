@@ -1,282 +1,196 @@
-// Bulk IBAN checksum validator, built for speed in plain Node.
+// Pair-Table IBAN Validator: two bytes per step, mod-97 twice per IBAN.
 //
-// The whole input is scanned as bytes. The first four non-space
-// characters of a line (two letters, two check digits) are held aside
-// as one six-digit number, because the ISO 13616 rearrangement moves
-// them to the end: appending them later is a single multiply by
-// 10^6 mod 97 = 27 instead of a second pass over the line.
+// One pass over the input bytes. The body of each line (everything after
+// the first four stripped characters) is consumed two bytes at a time
+// through a 65536-entry table that packs, for every byte pair, the pair's
+// numeric value, its decimal multiplier, how many stripped characters it
+// holds and how many decimal digits those characters expand to. Spaces
+// and lower case are folded into the table, so the hot loop has no
+// per-character branches. The running remainder is reduced mod 97 only
+// when at least ten fresh digits have accumulated, which keeps every
+// intermediate below 98 * 10^13, far inside the exact-integer range of a
+// double. The four head characters are appended arithmetically at the
+// end: total = body * 10^6 + head, and 10^6 mod 97 = 27, so a single
+// final (rem * 27 + head) % 97 decides validity.
 //
-// The body is consumed two bytes at a time through a lookup table.
-// Each table entry packs everything a byte pair contributes: its
-// numeric value (digits count once, letters count as two digits,
-// spaces count as nothing), the power of ten to shift the running
-// remainder by, how many real characters the pair held, its digit
-// length, and a sign bit marking pairs that can never appear in a
-// valid IBAN. The remainder is only reduced mod 97 once ten or more
-// digit-equivalents have piled up, which keeps every intermediate
-// value exactly representable in a double while cutting the number
-// of modulo operations to roughly two per IBAN.
-//
-// A line that is already known to be invalid is abandoned to the
-// next newline with a native indexOf, and answers are written byte
-// by byte into one preallocated buffer: no strings, no regex, no
-// per-line allocation.
+// Lines that cannot be valid (fewer than two leading letters, a letter
+// in the check digits, a bad character, more than 34 stripped
+// characters) bail out to a plain byte scan for the next LF, which is
+// far cheaper than a native indexOf call for the short junk lines the
+// tests are full of. Output is written byte by byte into a preallocated
+// buffer; no string is built per line.
+import fs from 'node:fs';
 
-import { readdirSync, readFileSync, writeFileSync, mkdirSync } from 'node:fs';
-import { join } from 'node:path';
-
-const POW10 = [1, 10, 100, 1000, 10000];
-
-// What one body byte contributes, per ASCII code: its numeric
-// value, its digit length, whether it counts as a character, and
-// whether it is illegal. Spaces contribute nothing at all; digits
-// count once; letters count as their two-digit value (A=10..Z=35),
-// with lowercase folded up. Everything else starts out illegal.
-const BYTE_VALUE = new Int16Array(128);
-const BYTE_DIGITS = new Int8Array(128);
-const BYTE_COUNT = new Int8Array(128);
-const BYTE_BAD = new Int8Array(128).fill(1);
-BYTE_BAD[32] = 0;
-for (let c = 48; c <= 57; c++) {
-  BYTE_VALUE[c] = c - 48;
-  BYTE_DIGITS[c] = 1;
-  BYTE_COUNT[c] = 1;
-  BYTE_BAD[c] = 0;
-}
-for (let c = 65; c <= 90; c++) {
-  BYTE_VALUE[c] = c - 55;
-  BYTE_DIGITS[c] = 2;
-  BYTE_COUNT[c] = 1;
-  BYTE_BAD[c] = 0;
-}
-for (let c = 97; c <= 122; c++) {
-  BYTE_VALUE[c] = c - 87;
-  BYTE_DIGITS[c] = 2;
-  BYTE_COUNT[c] = 1;
-  BYTE_BAD[c] = 0;
-}
-
-// Pair table, indexed by (first byte << 7) | second byte for ASCII.
-// Packed layout: value in bits 0..11, shift multiplier in bits
-// 12..25, character count in bits 26..27, digit length in bits
-// 28..30, and the sign bit set when either byte is illegal.
-const PAIR = new Int32Array(16384);
-for (let a = 0; a < 128; a++) {
-  const va = BYTE_VALUE[a];
-  const da = BYTE_DIGITS[a];
-  const ca = BYTE_COUNT[a];
-  const ba = BYTE_BAD[a];
-  const base = a << 7;
-  for (let b = 0; b < 128; b++) {
-    const digits = da + BYTE_DIGITS[b];
-    PAIR[base | b] =
-      (va * POW10[BYTE_DIGITS[b]] + BYTE_VALUE[b]) |
-      (POW10[digits] << 12) |
-      ((ca + BYTE_COUNT[b]) << 26) |
-      (digits << 28) |
-      ((ba | BYTE_BAD[b]) << 31);
+// ---- pair table -------------------------------------------------------
+// Entry layout (Int32): value | multiplier << 12 | count << 26 |
+// digit-length << 28. Zero marks a pair containing a byte that is not a
+// space, digit or ASCII letter (LF included); every legal pair packs to
+// a non-zero word because its multiplier is at least 1.
+const T = new Int32Array(65536);
+{
+  // Per-byte facts for the 63 legal bytes: [value, multiplier, count, digits]
+  const legal = [];
+  legal.push([32, 0, 1, 0, 0]); // space: contributes nothing
+  for (let c = 48; c <= 57; c++) legal.push([c, c - 48, 10, 1, 1]);
+  for (let c = 65; c <= 90; c++) legal.push([c, c - 55, 100, 1, 2]);
+  for (let c = 97; c <= 122; c++) legal.push([c, c - 87, 100, 1, 2]);
+  for (const [a, va, ma, ca, da] of legal) {
+    const row = a << 8;
+    for (const [b, vb, mb, cb, db] of legal) {
+      T[row | b] = (va * mb + vb) | ((ma * mb) << 12) | ((ca + cb) << 26) | ((da + db) << 28);
+    }
   }
 }
 
-function solve(input) {
-  const n = input.length;
-  // Padded copy so pair reads and the head probe never run off the
-  // end; the padding bytes are newlines, which end any open line.
-  const buf = new Uint8Array(n + 4);
-  buf.set(input);
-  buf[n] = 10;
-  buf[n + 1] = 10;
-  buf[n + 2] = 10;
-  buf[n + 3] = 10;
+// ---- input ------------------------------------------------------------
+let buf;
+let outPath = null;
+try {
+  // Graded runs mount /input and /output; the local grade driver hands
+  // the same directories over through the environment instead.
+  const inDir = process.env.MAKEFUN_INPUT_DIR ?? '/input';
+  const outDir = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
+  const files = fs.readdirSync(inDir);
+  const file = files.find((f) => f.endsWith('.in')) ?? files[0];
+  buf = fs.readFileSync(inDir + '/' + file);
+  outPath = outDir + '/' + file.replace(/\.in$/, '.out');
+} catch {
+  buf = fs.readFileSync(0); // local runs: stdin in, stdout out
+}
+// The tests end every line with LF; if a local file does not, add the
+// sentinel so the scans below always terminate inside the buffer. An
+// empty input has no lines and must produce no output, so it is left
+// alone and the main loop simply never runs.
+if (buf.length > 0 && buf[buf.length - 1] !== 10) {
+  buf = Buffer.concat([buf, Buffer.from([10])]);
+}
+const b = new Uint8Array(buf.buffer, buf.byteOffset, buf.length);
+const n = b.length;
 
-  let cap = (n >> 1) + 1024;
-  let out = new Uint8Array(cap + 16);
-  let o = 0;
-  let i = 0;
+// ---- output buffer ----------------------------------------------------
+// At most 11 bytes per line; grow by doubling if a test ever exceeds the
+// first allocation (about 120k lines fit before the first grow).
+let outB = Buffer.allocUnsafe(Math.max(1310720, n >> 1));
+let out = new Uint8Array(outB.buffer, outB.byteOffset, outB.length);
+let o = 0;
+let i = 0;
 
-  while (i < n) {
-    // Empty lines are answered without touching the machinery below.
-    if (buf[i] === 10) {
-      if (o + 16 > cap) {
-        const bigger = new Uint8Array(cap * 2 + 16);
-        bigger.set(out.subarray(0, o));
-        out = bigger;
-        cap *= 2;
-      }
-      out[o++] = 88;
-      out[o++] = 88;
-      out[o++] = 32;
-      out[o++] = 73;
-      out[o++] = 78;
-      out[o++] = 86;
-      out[o++] = 65;
-      out[o++] = 76;
-      out[o++] = 73;
-      out[o++] = 68;
-      out[o++] = 10;
+while (i < n) {
+  if (o + 11 > out.length) {
+    const nb = Buffer.allocUnsafe(out.length * 2);
+    outB.copy(nb);
+    outB = nb;
+    out = new Uint8Array(nb.buffer, nb.byteOffset, nb.length);
+  }
+  let c = b[i];
+  if (c === 10) { // empty line
+    out[o] = 88; out[o + 1] = 88; out[o + 2] = 32; out[o + 3] = 73;
+    out[o + 4] = 78; out[o + 5] = 86; out[o + 6] = 65; out[o + 7] = 76;
+    out[o + 8] = 73; out[o + 9] = 68; out[o + 10] = 10; o += 11; i++;
+    continue;
+  }
+
+  // ---- head: two letters and two check digits, spaces anywhere -------
+  let cc1, cc2, head;
+  const f1 = c | 32, f2 = b[i + 1] | 32;
+  if (f1 >= 97 && f1 <= 122 && f2 >= 97 && f2 <= 122 &&
+      b[i + 2] >= 48 && b[i + 2] <= 57 && b[i + 3] >= 48 && b[i + 3] <= 57) {
+    // Fast path: LLDD with no spaces, the common layout.
+    cc1 = f1 - 32; cc2 = f2 - 32;
+    head = (((cc1 - 55) * 100 + (cc2 - 55)) * 10 + (b[i + 2] - 48)) * 10 + (b[i + 3] - 48);
+    i += 4;
+  } else {
+    while (c === 32) { i++; c = b[i]; }
+    let f = c | 32;
+    if (f < 97 || f > 122) { // fewer than two leading letters
+      out[o] = 88; out[o + 1] = 88; out[o + 2] = 32; out[o + 3] = 73;
+      out[o + 4] = 78; out[o + 5] = 86; out[o + 6] = 65; out[o + 7] = 76;
+      out[o + 8] = 73; out[o + 9] = 68; out[o + 10] = 10; o += 11;
+      while (b[i] !== 10) i++;
       i++;
       continue;
     }
-
-    let cc1 = 88; // 'X'
-    let cc2 = 88;
-    let head = 0;
-    let bad = false;
-    let pos = 0; // non-space characters consumed in the head; -1 = line ended
-
-    // Fast path: the common LLDD opening with no spaces inside it.
-    // Setting bit 5 folds both cases onto lowercase, so one range
-    // check per letter covers A-Z and a-z; the folded byte minus 87
-    // is the letter's two-digit value.
-    const a = buf[i];
-    const b = buf[i + 1];
-    const c = buf[i + 2];
-    const d = buf[i + 3];
-    const la = a | 32;
-    const lb = b | 32;
-    if (la >= 97 && la <= 122 && lb >= 97 && lb <= 122 && c >= 48 && c <= 57 && d >= 48 && d <= 57) {
-      cc1 = la - 32;
-      cc2 = lb - 32;
-      head = ((la - 87) * 100 + (lb - 87)) * 100 + (c - 48) * 10 + (d - 48);
-      pos = 4;
-      i += 4;
-    } else {
-      // Slow path: walk the head allowing spaces anywhere. The
-      // country code is only adopted once both letters are known
-      // good; anything else reports XX.
-      let first = 88;
-      while (pos < 4 && i < n) {
-        let ch = buf[i++];
-        if (ch === 10) {
-          pos = -1;
-          break;
-        }
-        if (ch === 32) continue;
-        if (ch >= 97 && ch <= 122) ch -= 32;
-        if (pos < 2) {
-          if (ch < 65 || ch > 90) {
-            bad = true;
-            break;
-          }
-          if (pos === 0) first = ch;
-          else {
-            cc1 = first;
-            cc2 = ch;
-          }
-          head = head * 100 + (ch - 55);
-        } else {
-          if (ch < 48 || ch > 57) {
-            bad = true;
-            break;
-          }
-          head = head * 10 + (ch - 48);
-        }
-        pos++;
-      }
+    cc1 = f - 32; i++; c = b[i];
+    while (c === 32) { i++; c = b[i]; }
+    f = c | 32;
+    if (f < 97 || f > 122) {
+      out[o] = 88; out[o + 1] = 88; out[o + 2] = 32; out[o + 3] = 73;
+      out[o + 4] = 78; out[o + 5] = 86; out[o + 6] = 65; out[o + 7] = 76;
+      out[o + 8] = 73; out[o + 9] = 68; out[o + 10] = 10; o += 11;
+      while (b[i] !== 10) i++;
+      i++;
+      continue;
     }
-
-    let rem = 0;
-    let weight = 0; // digit-equivalents since the last reduction
-    let body = 0; // non-space body characters
-    if (!bad && pos === 4) {
-      for (;;) {
-        const c1 = buf[i];
-        if (c1 === 10) {
-          i++;
-          break;
-        }
-        const c2 = buf[i + 1];
-        if (c1 >= 128 || c2 >= 128) {
-          bad = true;
-          break;
-        }
-        if (c2 === 10) {
-          // One trailing character: pair it with a space so the
-          // table still describes it exactly.
-          const p = PAIR[(c1 << 7) | 32];
-          if (p < 0) {
-            bad = true;
-            break;
-          }
-          body += (p >> 26) & 3;
-          rem = rem * ((p >> 12) & 16383) + (p & 4095);
-          i += 2;
-          break;
-        }
-        const p = PAIR[(c1 << 7) | c2];
-        if (p < 0) {
-          bad = true;
-          break;
-        }
-        body += (p >> 26) & 3;
-        rem = rem * ((p >> 12) & 16383) + (p & 4095);
-        weight += (p >>> 28) & 7;
-        if (weight >= 10) {
-          rem %= 97;
-          weight = 0;
-          // Overlong bodies are rejected here, at reduction points,
-          // rather than on every pair; the final length check below
-          // catches any that end between reductions. A line of pure
-          // spaces never reaches this, but it also never grows the
-          // body count, and pairs still scan it two bytes at a time.
-          if (body > 30) {
-            bad = true;
-            break;
-          }
-        }
-        i += 2;
-      }
+    cc2 = f - 32; i++; c = b[i];
+    while (c === 32) { i++; c = b[i]; }
+    if (c < 48 || c > 57) { // letter or junk in the check digits
+      out[o] = cc1; out[o + 1] = cc2; out[o + 2] = 32; out[o + 3] = 73;
+      out[o + 4] = 78; out[o + 5] = 86; out[o + 6] = 65; out[o + 7] = 76;
+      out[o + 8] = 73; out[o + 9] = 68; out[o + 10] = 10; o += 11;
+      while (b[i] !== 10) i++;
+      i++;
+      continue;
     }
-
-    if (bad) {
-      const j = input.indexOf(10, i);
-      i = j < 0 ? n : j + 1;
+    const d1 = c - 48; i++; c = b[i];
+    while (c === 32) { i++; c = b[i]; }
+    if (c < 48 || c > 57) {
+      out[o] = cc1; out[o + 1] = cc2; out[o + 2] = 32; out[o + 3] = 73;
+      out[o + 4] = 78; out[o + 5] = 86; out[o + 6] = 65; out[o + 7] = 76;
+      out[o + 8] = 73; out[o + 9] = 68; out[o + 10] = 10; o += 11;
+      while (b[i] !== 10) i++;
+      i++;
+      continue;
     }
-
-    // Total length 15..34 means a body of 11..30; the deferred head
-    // is appended with the x27 factor explained at the top. One
-    // modulo suffices here: the reduction rule above keeps
-    // rem < 97 * 10^11 at this point (at most nine unreduced
-    // digit-equivalents, plus a trailing character worth two), so
-    // rem * 27 + head stays far below 2^53 and exact.
-    const valid =
-      !bad && pos === 4 && body >= 11 && body <= 30 && (rem * 27 + head) % 97 === 1;
-
-    if (o + 16 > cap) {
-      const bigger = new Uint8Array(cap * 2 + 16);
-      bigger.set(out.subarray(0, o));
-      out = bigger;
-      cap *= 2;
-    }
-    out[o++] = cc1;
-    out[o++] = cc2;
-    out[o++] = 32;
-    if (valid) {
-      out[o++] = 86; // V
-      out[o++] = 65; // A
-      out[o++] = 76; // L
-      out[o++] = 73; // I
-      out[o++] = 68; // D
-    } else {
-      out[o++] = 73; // I
-      out[o++] = 78; // N
-      out[o++] = 86; // V
-      out[o++] = 65; // A
-      out[o++] = 76; // L
-      out[o++] = 73; // I
-      out[o++] = 68; // D
-    }
-    out[o++] = 10;
+    head = (((cc1 - 55) * 100 + (cc2 - 55)) * 10 + d1) * 10 + (c - 48);
+    i++;
   }
 
-  return out.subarray(0, o);
+  // ---- body: two bytes per step ---------------------------------------
+  let rem = 0, cnt = 4, dl = 0, bad = false;
+  for (;;) {
+    const t = T[(b[i] << 8) | b[i + 1]];
+    if (t === 0) {
+      if (b[i] === 10) { i++; break; }
+      if (b[i + 1] === 10) {
+        // One trailing byte before the LF: fold it in as a pair with a
+        // trailing space, which contributes nothing.
+        const s = T[(b[i] << 8) | 32];
+        if (s === 0) bad = true;
+        else { rem = rem * ((s >> 12) & 16383) + (s & 4095); cnt += (s >> 26) & 3; }
+        i += 2;
+        break;
+      }
+      bad = true; // punctuation or a non-ASCII byte inside the line
+      while (b[i] !== 10) i++;
+      i++;
+      break;
+    }
+    rem = rem * ((t >> 12) & 16383) + (t & 4095);
+    cnt += (t >> 26) & 3;
+    dl += t >> 28;
+    i += 2;
+    if (dl >= 10) {
+      rem %= 97;
+      dl = 0;
+      if (cnt > 34) { // too long; stop paying for the rest of the line
+        bad = true;
+        while (b[i] !== 10) i++;
+        i++;
+        break;
+      }
+    }
+  }
+
+  if (!bad && cnt >= 15 && cnt <= 34 && (rem * 27 + head) % 97 === 1) {
+    out[o] = cc1; out[o + 1] = cc2; out[o + 2] = 32; out[o + 3] = 86;
+    out[o + 4] = 65; out[o + 5] = 76; out[o + 6] = 73; out[o + 7] = 68;
+    out[o + 8] = 10; o += 9;
+  } else {
+    out[o] = cc1; out[o + 1] = cc2; out[o + 2] = 32; out[o + 3] = 73;
+    out[o + 4] = 78; out[o + 5] = 86; out[o + 6] = 65; out[o + 7] = 76;
+    out[o + 8] = 73; out[o + 9] = 68; out[o + 10] = 10; o += 11;
+  }
 }
 
-const inputDir = process.env.MAKEFUN_INPUT_DIR || '/input';
-const outputDir = process.env.MAKEFUN_OUTPUT_DIR || '/output';
-mkdirSync(outputDir, { recursive: true });
-const names = readdirSync(inputDir).filter((name) => name.endsWith('.in'));
-for (const name of names) {
-  const data = readFileSync(join(inputDir, name));
-  writeFileSync(join(outputDir, name.slice(0, -3) + '.out'), solve(data));
-}
+if (outPath !== null) fs.writeFileSync(outPath, outB.subarray(0, o));
+else fs.writeSync(1, outB, 0, o);
